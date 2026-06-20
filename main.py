@@ -1,4 +1,3 @@
-import inspect
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -99,127 +98,183 @@ TOOL_REGISTRY = {
     "edit_file": edit_file_tool,
 }
 
-SYSTEM_PROMPT = """You are a coding assistant whose goal it is to help us solve coding tasks.
-You have access to a series of tools you can execute. Here are the tools you can execute:
+OPENAI_TOOLS = [
+    {
+        "type": "function",
+        "name": "read_file",
+        "description": "Gets the full content of a file provided by the user.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "filename": {
+                    "type": "string",
+                    "description": "The name or path of the file to read.",
+                },
+            },
+            "required": ["filename"],
+            "additionalProperties": False,
+        },
+        "strict": True,
+    },
+    {
+        "type": "function",
+        "name": "list_files",
+        "description": "Lists the files in a directory provided by the user.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "The path to a directory to list files from.",
+                },
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+        "strict": True,
+    },
+    {
+        "type": "function",
+        "name": "edit_file",
+        "description": "Replaces first occurrence of old_str with new_str in a file. If old_str is empty, create or overwrite the file with new_str.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "The path to the file to edit.",
+                },
+                "old_str": {
+                    "type": "string",
+                    "description": "The string to replace. Use an empty string to create or overwrite the file.",
+                },
+                "new_str": {
+                    "type": "string",
+                    "description": "The replacement string.",
+                },
+            },
+            "required": ["path", "old_str", "new_str"],
+            "additionalProperties": False,
+        },
+        "strict": True,
+    },
+]
 
-{tool_list_repr}
-
-When you want to use a tool, reply with exactly one line in the format: 'tool: TOOL_NAME({{JSON_ARGS}})' and nothing else.
-Use compact single-line JSON with double quotes.
-After receiving a tool_result(...) message, continue the task.
-If no tool is needed, respond normally.
-"""
-
-
-def get_tool_str_representation(tool_name: str) -> str:
-    tool = TOOL_REGISTRY[tool_name]
-    return f"""Name: {tool_name}
-Description: {tool.__doc__}
-Signature: {inspect.signature(tool)}
+SYSTEM_PROMPT = """
+You are a coding assistant whose goal it is to help us solve coding tasks.
+You have access to a series of tools you can execute.
 """
 
 
 def get_full_system_prompt() -> str:
-    tool_str_repr = ""
-    for tool_name in TOOL_REGISTRY:
-        tool_str_repr += "TOOL\n===" + get_tool_str_representation(tool_name)
-        tool_str_repr += f"\n{'=' * 15}\n"
-    return SYSTEM_PROMPT.format(tool_list_repr=tool_str_repr)
+    return SYSTEM_PROMPT
 
 
-def extract_tool_invocations(text: str) -> List[Tuple[str, Dict[str, Any]]]:
+def extract_tool_invocations(output: List[Any]) -> List[Tuple[str, Dict[str, Any], Any]]:
     """
-    Return list of (tool_name, args) requested in 'tool: name({...})' lines.
-    The parser expects single-line, compact JSON in parentheses.
+    Return list of (tool_name, args, tool_call) requested by Responses API
+    function_call output items.
     """
     invocations = []
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line.startswith("tool:"):
+    for op in output:
+        if op.type != "function_call":
             continue
 
         try:
-            after = line[len("tool:"):].strip()
-            name, rest = after.split("(", 1)
-            name = name.strip()
-            if not rest.endswith(")"):
-                continue
-            json_str = rest[:-1].strip()
-            args = json.loads(json_str)
-            invocations.append((name, args))
+            invocations.append((op.name, json.loads(op.arguments), op))
         except Exception:
-            continue
+            print("*********** FAILED TO LOAD TOOL CALL *************")
+            print(op)
+            print("*********** FAILED TO LOAD TOOL CALL *************")
 
     return invocations
 
 
-def execute_llm_call(conversation: List[Dict[str, str]]) -> str:
-    system_content = ""
-    messages = []
-
-    for msg in conversation:
-        if msg["role"] == "system":
-            system_content = msg["content"]
-        else:
-            messages.append(msg)
-
+def execute_llm_call(system_content: str, input_messages: List[Any]):
     response = client.responses.create(
         model="gpt-5.5",
         instructions=system_content,
-        input=messages,
+        input=input_messages,
+        tools=OPENAI_TOOLS,
         max_output_tokens=2000,
     )
-    return response.output_text
+    return response.output, response
+
+
+def execute_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    tool = TOOL_REGISTRY.get(name)
+    if tool is None:
+        return {
+            "error": f"Unknown tool: {name}",
+            "tool_name": name,
+        }
+
+    try:
+        if name == "read_file":
+            return tool(args.get("filename", "."))
+        if name == "list_files":
+            return tool(args.get("path", "."))
+        if name == "edit_file":
+            return tool(
+                args.get("path", "."),
+                args.get("old_str", ""),
+                args.get("new_str", ""),
+            )
+    except Exception as exc:
+        return {
+            "error": "Tool execution failed",
+            "tool_name": name,
+            "exception_type": type(exc).__name__,
+            "message": str(exc),
+        }
+
+    return {
+        "error": f"Unhandled tool: {name}",
+        "tool_name": name,
+    }
 
 
 def run_coding_agent_loop():
-    print(get_full_system_prompt())
-    conversation = [{
-        "role": "system",
-        "content": get_full_system_prompt(),
-    }]
+    system_content = get_full_system_prompt()
+
+    print("*********** SYSTEM PROMPT *************")
+    print(system_content)
+    print("*********** SYSTEM PROMPT *************")
+
+    conversation: List[Any] = []
 
     while True:
         try:
-            user_input = input(f"{YOU_COLOR}You:{RESET_COLOR}: ")
+            user_input = input(f"{YOU_COLOR}You:{RESET_COLOR}:")
         except (KeyboardInterrupt, EOFError):
             break
 
+        user_message = user_input.strip()
         conversation.append({
             "role": "user",
-            "content": user_input.strip(),
+            "content": user_message,
         })
 
         while True:
-            assistant_response = execute_llm_call(conversation)
-            tool_invocations = extract_tool_invocations(assistant_response)
+            assistant_output, assistant_response = execute_llm_call(system_content, conversation)
+            tool_invocations = extract_tool_invocations(assistant_output)
 
             if not tool_invocations:
-                print(f"{ASSISTANT_COLOR}Assistant:{RESET_COLOR}: {assistant_response}")
-                conversation.append({
-                    "role": "assistant",
-                    "content": assistant_response,
-                })
+                output_text = assistant_response.output_text
+                print(f"{ASSISTANT_COLOR}Assistant:{RESET_COLOR}: {output_text}")
+                conversation.extend(assistant_output)
                 break
 
-            for name, args in tool_invocations:
-                tool = TOOL_REGISTRY[name]
-                print(f"[Executing Tool] {name} with args: {args}")
+            conversation.extend(assistant_output)
 
-                if name == "read_file":
-                    resp = tool(args.get("filename", "."))
-                elif name == "list_files":
-                    resp = tool(args.get("path", "."))
-                elif name == "edit_file":
-                    resp = tool(
-                        args.get("path", "."),
-                        args.get("old_str", ""),
-                        args.get("new_str", ""),
-                    )
+            for name, args, tool_call in tool_invocations:
+                print(f"[Executing Tool] {name} with args: {args}")
+                resp = execute_tool(name, args)
 
                 conversation.append({
-                    "role": "user",
-                    "content": f"tool_result({json.dumps(resp)})",
+                    "type": "function_call_output",
+                    "call_id": tool_call.call_id,
+                    "output": json.dumps(resp),
                 })
 
 
